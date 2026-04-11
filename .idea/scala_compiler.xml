@@ -2,6 +2,6 @@
 <project version="4">
   <component name="ScalaCompilerConfiguration">
     <option name="separateProdTestSources" value="true" />
-    <profile name="sbt 1" modules="projet_scala,projet_scala.main,projet_scala.test" />
+    <profile name="sbt 1" modules="bank-system,bank-system.main,bank-system.test,projet_scala,projet_scala.main,projet_scala.test" />
   </component>
 </project>

@@ -7,8 +7,8 @@
         <option name="externalProjectPath" value="$PROJECT_DIR$" />
         <option name="modules">
           <set>
-            <option value="$PROJECT_DIR$" />
-            <option value="$PROJECT_DIR$/project" />
+            <option value="H:\Desktop\New folder\New folder\Petri" />
+            <option value="H:\Desktop\New folder\New folder\Petri\project" />
           </set>
         </option>
         <option name="sbtVersion" value="1.12.9" />

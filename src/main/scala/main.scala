@@ -1,6 +1,0 @@
-
-@main
-def main(): Unit = {
-
-}
-
