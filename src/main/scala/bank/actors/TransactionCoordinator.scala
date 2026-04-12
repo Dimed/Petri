@@ -8,134 +8,135 @@ object TransactionCoordinator:
 
   type AccountRegistry = Map[String, ActorRef[AccountCommand]]
 
-  case class TransferContext(
-                              fromId:   String,
-                              toId:     String,
-                              amount:   Int,
-                              fromRef:  ActorRef[AccountCommand],
-                              toRef:    ActorRef[AccountCommand],
-                              replyTo:  ActorRef[TransferResponse],
-                              auditRef: ActorRef[AuditCommand],
-                              accounts: AccountRegistry
-                            )
+  sealed trait Phase
+  case object Idle                extends Phase
+  case object WaitingFirstLock    extends Phase
+  case object WaitingSecondLock   extends Phase
+  case object WaitingWithdraw     extends Phase
+  case object WaitingDeposit      extends Phase
+
+  case class State(
+                    phase:      Phase                          = Idle,
+                    fromId:     String                         = "",
+                    toId:       String                         = "",
+                    amount:     Int                            = 0,
+                    fromRef:    Option[ActorRef[AccountCommand]] = None,
+                    toRef:      Option[ActorRef[AccountCommand]] = None,
+                    firstId:    String                         = "",
+                    firstRef:   Option[ActorRef[AccountCommand]] = None,
+                    secondId:   String                         = "",
+                    secondRef:  Option[ActorRef[AccountCommand]] = None,
+                    replyTo:    Option[ActorRef[TransferResponse]] = None,
+                    auditRef:   ActorRef[AuditCommand],
+                    accounts:   AccountRegistry
+                  )
 
   def apply(
              auditRef: ActorRef[AuditCommand],
              accounts: AccountRegistry
            ): Behavior[CoordinatorCommand] =
-    idle(auditRef, accounts)
+    handle(State(auditRef = auditRef, accounts = accounts))
 
-  private def idle(
-                    auditRef: ActorRef[AuditCommand],
-                    accounts: AccountRegistry
-                  ): Behavior[CoordinatorCommand] =
+  private def handle(state: State): Behavior[CoordinatorCommand] =
     Behaviors.receive { (ctx, msg) =>
-      msg match
 
-        case Transfer(fromId, toId, amount, replyTo) =>
-          (accounts.get(fromId), accounts.get(toId)) match
+      state.phase match
 
-            case (Some(fromRef), Some(toRef)) =>
-              ctx.log.info(s"Transfert initié : $fromId → $toId, montant=$amount€")
+        // ── IDLE : attend un transfert ──────────────────
+        case Idle =>
+          msg match
+            case Transfer(fromId, toId, amount, replyTo) =>
+              (state.accounts.get(fromId), state.accounts.get(toId)) match
+                case (Some(fromRef), Some(toRef)) =>
+                  ctx.log.info(s"Transfert initie : $fromId -> $toId, montant=$amount")
 
-              val tc = TransferContext(fromId, toId, amount, fromRef, toRef, replyTo, auditRef, accounts)
+                  val (firstId, firstRef, secondId, secondRef) =
+                    if fromId < toId then (fromId, fromRef, toId, toRef)
+                    else (toId, toRef, fromId, fromRef)
 
-              val (firstId, firstRef, secondId, secondRef) =
-                if fromId < toId then (fromId, fromRef, toId, toRef)
-                else (toId, toRef, fromId, fromRef)
+                  ctx.log.info(s"Verrouillage dans l'ordre : $firstId puis $secondId")
 
-              ctx.log.info(s"Verrouillage dans l'ordre : $firstId puis $secondId")
+                  val adapter = ctx.messageAdapter[AccountResponse](WithdrawResult.apply)
+                  firstRef ! LockAccount(adapter)
 
-              val withdrawAdapter = ctx.messageAdapter[AccountResponse](WithdrawResult.apply)
-              firstRef ! LockAccount(withdrawAdapter)
-              waitingFirstLock(tc, firstId, firstRef, secondId, secondRef)
+                  handle(state.copy(
+                    phase     = WaitingFirstLock,
+                    fromId    = fromId,
+                    toId      = toId,
+                    amount    = amount,
+                    fromRef   = Some(fromRef),
+                    toRef     = Some(toRef),
+                    firstId   = firstId,
+                    firstRef  = Some(firstRef),
+                    secondId  = secondId,
+                    secondRef = Some(secondRef),
+                    replyTo   = Some(replyTo)
+                  ))
 
-            case _ =>
-              ctx.log.error(s"Compte introuvable : $fromId ou $toId")
-              replyTo ! TransferFailed(s"Compte introuvable")
-              Behaviors.same
+                case _ =>
+                  ctx.log.error(s"Compte introuvable : $fromId ou $toId")
+                  replyTo ! TransferFailed("Compte introuvable")
+                  Behaviors.same
 
-        case _ => Behaviors.same
+            case _ => Behaviors.same
+
+        // ── WAITING FIRST LOCK ──────────────────────────
+        case WaitingFirstLock =>
+          msg match
+            case WithdrawResult(AccountLocked()) =>
+              ctx.log.info(s"${state.firstId} verrouille, verrouillage de ${state.secondId}...")
+              val adapter = ctx.messageAdapter[AccountResponse](WithdrawResult.apply)
+              state.secondRef.get ! LockAccount(adapter)
+              handle(state.copy(phase = WaitingSecondLock))
+
+            case _ => Behaviors.same
+
+        // ── WAITING SECOND LOCK ─────────────────────────
+        case WaitingSecondLock =>
+          msg match
+            case WithdrawResult(AccountLocked()) =>
+              ctx.log.info(s"Les deux comptes verrouilles -> debit ${state.fromId}")
+              val adapter = ctx.messageAdapter[AccountResponse](WithdrawResult.apply)
+              state.fromRef.get ! Withdraw(state.amount, adapter)
+              handle(state.copy(phase = WaitingWithdraw))
+
+            case _ => Behaviors.same
+
+        // ── WAITING WITHDRAW ────────────────────────────
+        case WaitingWithdraw =>
+          msg match
+            case WithdrawResult(WithdrawSuccess(_)) =>
+              ctx.log.info(s"Debit ${state.fromId} OK -> credit ${state.toId}")
+              val adapter = ctx.messageAdapter[AccountResponse](DepositResult.apply)
+              state.toRef.get ! Deposit(state.amount, adapter)
+              handle(state.copy(phase = WaitingDeposit))
+
+            case WithdrawResult(InsufficientFunds(balance)) =>
+              ctx.log.warn(s"Fonds insuffisants sur ${state.fromId} (solde=$balance)")
+              unlock(ctx, state)
+              state.replyTo.get ! TransferFailed(s"Fonds insuffisants : $balance")
+              state.auditRef ! LogTransfer(state.fromId, state.toId, state.amount, success = false)
+              handle(state.copy(phase = Idle))
+
+            case _ => Behaviors.same
+
+        // ── WAITING DEPOSIT ─────────────────────────────
+        case WaitingDeposit =>
+          msg match
+            case DepositResult(DepositSuccess(_)) =>
+              ctx.log.info(s"Transfert ${state.fromId} -> ${state.toId} termine OK")
+              unlock(ctx, state)
+              state.replyTo.get ! TransferSuccess(state.fromId, state.toId, state.amount)
+              state.auditRef ! LogTransfer(state.fromId, state.toId, state.amount, success = true)
+              handle(state.copy(phase = Idle))
+
+            case _ => Behaviors.same
     }
 
-  private def waitingFirstLock(
-                                tc:        TransferContext,
-                                firstId:   String,
-                                firstRef:  ActorRef[AccountCommand],
-                                secondId:  String,
-                                secondRef: ActorRef[AccountCommand]
-                              ): Behavior[CoordinatorCommand] =
-    Behaviors.receive { (ctx, msg) =>
-      msg match
-
-        case WithdrawResult(AccountLocked()) =>
-          ctx.log.info(s"$firstId verrouillé, verrouillage de $secondId...")
-          val adapter = ctx.messageAdapter[AccountResponse](WithdrawResult.apply)
-          secondRef ! LockAccount(adapter)
-          waitingSecondLock(tc, firstRef, secondRef)
-
-        case _ => Behaviors.same
-    }
-
-  private def waitingSecondLock(
-                                 tc:        TransferContext,
-                                 firstRef:  ActorRef[AccountCommand],
-                                 secondRef: ActorRef[AccountCommand]
-                               ): Behavior[CoordinatorCommand] =
-    Behaviors.receive { (ctx, msg) =>
-      msg match
-
-        case WithdrawResult(AccountLocked()) =>
-          ctx.log.info(s"Les deux comptes verrouillés → débit ${tc.fromId}")
-          val adapter = ctx.messageAdapter[AccountResponse](WithdrawResult.apply)
-          tc.fromRef ! Withdraw(tc.amount, adapter)
-          waitingWithdraw(tc)
-
-        case _ => Behaviors.same
-    }
-
-  private def waitingWithdraw(
-                               tc: TransferContext
-                             ): Behavior[CoordinatorCommand] =
-    Behaviors.receive { (ctx, msg) =>
-      msg match
-
-        case WithdrawResult(WithdrawSuccess(_)) =>
-          ctx.log.info(s"Débit ${tc.fromId} OK → crédit ${tc.toId}")
-          val adapter = ctx.messageAdapter[AccountResponse](DepositResult.apply)
-          tc.toRef ! Deposit(tc.amount, adapter)
-          waitingDeposit(tc)
-
-        case WithdrawResult(InsufficientFunds(balance)) =>
-          ctx.log.warn(s"Fonds insuffisants sur ${tc.fromId} (solde=$balance€)")
-          unlockBoth(ctx, tc)
-          tc.replyTo ! TransferFailed(s"Fonds insuffisants : $balance€")
-          tc.auditRef ! LogTransfer(tc.fromId, tc.toId, tc.amount, success = false)
-          idle(tc.auditRef, tc.accounts)
-
-        case _ => Behaviors.same
-    }
-
-  private def waitingDeposit(
-                              tc: TransferContext
-                            ): Behavior[CoordinatorCommand] =
-    Behaviors.receive { (ctx, msg) =>
-      msg match
-
-        case DepositResult(DepositSuccess(_)) =>
-          ctx.log.info(s"Transfert ${tc.fromId} → ${tc.toId} terminé ✓")
-          unlockBoth(ctx, tc)
-          tc.replyTo ! TransferSuccess(tc.fromId, tc.toId, tc.amount)
-          tc.auditRef ! LogTransfer(tc.fromId, tc.toId, tc.amount, success = true)
-          idle(tc.auditRef, Map(tc.fromId -> tc.fromRef, tc.toId -> tc.toRef))
-
-        case _ => Behaviors.same
-    }
-
-  private def unlockBoth(
-                          ctx: akka.actor.typed.scaladsl.ActorContext[CoordinatorCommand],
-                          tc:  TransferContext
-                        ): Unit =
+  private def unlock(
+                      ctx:   akka.actor.typed.scaladsl.ActorContext[CoordinatorCommand],
+                      state: State
+                    ): Unit =
     val adapter = ctx.messageAdapter[AccountResponse](WithdrawResult.apply)
-    tc.fromRef ! UnlockAccount(adapter)
-    tc.toRef   ! UnlockAccount(adapter)
+    state.fromRef.foreach(_ ! UnlockAccount(adapter))
+    state.toRef.foreach(_   ! UnlockAccount(adapter))
